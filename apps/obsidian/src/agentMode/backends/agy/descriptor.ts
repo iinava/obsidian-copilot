@@ -2,7 +2,6 @@ import { Notice } from "obsidian";
 import {
   getSettings,
   subscribeToSettingsChange,
-  updateAgentModeBackendFields,
   type CopilotSettings,
 } from "@/settings/model";
 import { getVaultBase } from "@/utils/vaultPath";
@@ -23,11 +22,14 @@ import {
   formatAgyModelWireId,
   getCachedAgyModels,
   parseAgyModelWireId,
-  subscribeAgyModels,
 } from "./agyModels";
 import { AgyLogo } from "./AgyLogo";
 import { AgySettingsPanel } from "./AgySettingsPanel";
 import { openAgyInTerminal, resolveAgyBinarySync } from "./agyBinaryResolver";
+
+const ABSENT_STATE: InstallState = Object.freeze({ kind: "absent" });
+const READY_MANAGED_STATE: InstallState = Object.freeze({ kind: "ready", source: "managed" });
+const READY_CUSTOM_STATE: InstallState = Object.freeze({ kind: "ready", source: "custom" });
 
 const agyWire: ModelWireCodec = {
   encode: (selection: ModelSelection) => formatAgyModelWireId(selection),
@@ -81,9 +83,9 @@ export const AgyBackendDescriptor: BackendDescriptor = {
     const customPath = settings.agentMode?.backends?.agy?.binaryPath;
     const found = resolveAgyBinarySync(customPath);
     if (found) {
-      return { kind: "ready", source: customPath ? "custom" : "managed" };
+      return customPath ? READY_CUSTOM_STATE : READY_MANAGED_STATE;
     }
-    return { kind: "absent" };
+    return ABSENT_STATE;
   },
 
   getResolvedBinaryPath(settings: CopilotSettings): string | null {
@@ -91,12 +93,11 @@ export const AgyBackendDescriptor: BackendDescriptor = {
   },
 
   subscribeInstallState(cb: () => void): () => void {
-    const unsubSettings = subscribeToSettingsChange(cb);
-    const unsubModels = subscribeAgyModels(cb);
-    return () => {
-      unsubSettings();
-      unsubModels();
-    };
+    return subscribeToSettingsChange((prev, next) => {
+      if (prev.agentMode?.backends?.agy?.binaryPath !== next.agentMode?.backends?.agy?.binaryPath) {
+        cb();
+      }
+    });
   },
 
   openInstallUI(app): void {
@@ -126,7 +127,6 @@ export const AgyBackendDescriptor: BackendDescriptor = {
   SettingsPanel: AgySettingsPanel,
 
   async applySelection(session: ModelSelectionSession, selection: ModelSelection): Promise<void> {
-    updateAgentModeBackendFields("agy", { defaultModel: selection });
     await session.applyModelWireId(agyWire.encode(selection));
   },
 };
