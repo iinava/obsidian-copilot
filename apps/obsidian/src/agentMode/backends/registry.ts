@@ -1,25 +1,28 @@
 import type { CopilotSettings } from "@/settings/model";
+import { AgyBackendDescriptor } from "./agy/descriptor";
 import { ClaudeBackendDescriptor } from "./claude/descriptor";
 import { CodexBackendDescriptor } from "./codex/descriptor";
 import { OpencodeBackendDescriptor } from "./opencode/descriptor";
 import type { BackendDescriptor, BackendId } from "@/agentMode/session/types";
 
 export const backendRegistry: Record<BackendId, BackendDescriptor> = {
+  agy: AgyBackendDescriptor,
   opencode: OpencodeBackendDescriptor,
   claude: ClaudeBackendDescriptor,
   codex: CodexBackendDescriptor,
 };
 
-export const RECOMMENDED_BACKEND_ID: BackendId = "opencode";
+export const RECOMMENDED_BACKEND_ID: BackendId = "agy";
 
 let displayOrderCache: BackendDescriptor[] | null = null;
 
 export function backendDisplayOrder(): BackendDescriptor[] {
   if (!displayOrderCache) {
     displayOrderCache = [
-      OpencodeBackendDescriptor,
+      AgyBackendDescriptor,
       ClaudeBackendDescriptor,
       CodexBackendDescriptor,
+      OpencodeBackendDescriptor,
     ];
   }
   return displayOrderCache;

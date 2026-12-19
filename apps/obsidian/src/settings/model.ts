@@ -137,6 +137,7 @@ export interface CopilotSettings {
     byok: { anthropic?: string; openai?: string; google?: string };
     activeBackend: string;
     backends: {
+      agy?: AgyBackendSettings;
       opencode?: OpencodeBackendSettings;
       claude?: ClaudeBackendSettings;
       codex?: CodexBackendSettings;
@@ -175,6 +176,12 @@ export interface CopilotSettings {
 export type SelfHostSearchProvider = "firecrawl" | "perplexity" | "parallel" | "exa";
 
 export type ClaudeAutoModePermission = "acceptEdits" | "auto" | "bypassPermissions";
+
+export interface AgyBackendSettings {
+  binaryPath?: string;
+  defaultModel?: ModelSelection | null;
+  defaultMode?: CopilotMode | null;
+}
 
 export interface ClaudeBackendSettings {
   defaultModel?: ModelSelection | null;
@@ -799,10 +806,18 @@ function sanitizeAgentMode(raw: unknown): CopilotSettings["agentMode"] {
 
   const backendsRaw =
     r.backends && typeof r.backends === "object" ? (r.backends as Record<string, unknown>) : {};
+  const existingAgy = backendsRaw.agy as Record<string, unknown> | undefined;
   const existingOpencode = backendsRaw.opencode as Record<string, unknown> | undefined;
   const existingClaude = backendsRaw.claude as Record<string, unknown> | undefined;
   const existingCodex = backendsRaw.codex as Record<string, unknown> | undefined;
 
+  const agySlice: AgyBackendSettings | undefined = existingAgy
+    ? {
+        ...(typeof existingAgy.binaryPath === "string" && existingAgy.binaryPath.trim()
+          ? { binaryPath: existingAgy.binaryPath.trim() }
+          : {}),
+      }
+    : undefined;
   const opencodeSlice = existingOpencode
     ? sanitizeOpencodeBackendSettings(existingOpencode)
     : undefined;
@@ -810,6 +825,7 @@ function sanitizeAgentMode(raw: unknown): CopilotSettings["agentMode"] {
   const codexSlice = existingCodex ? sanitizeCodexBackendSettings(existingCodex) : undefined;
 
   const backends: CopilotSettings["agentMode"]["backends"] = {};
+  if (agySlice) backends.agy = agySlice;
   if (opencodeSlice) backends.opencode = opencodeSlice;
   if (claudeSlice) backends.claude = claudeSlice;
   if (codexSlice) backends.codex = codexSlice;
