@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import type { Interface as ReadlineInterface } from "node:readline";
 import { v4 as uuidv4 } from "uuid";
 import { requireNodeModule } from "@/utils/desktopRuntime";
 import type {
@@ -35,13 +36,33 @@ import {
 
 export { AGY_DEFAULT_MODEL_ID };
 
+interface ActiveTurn {
+  turnId: string;
+  messageId: string;
+  streamedAnyText: boolean;
+  resultError?: string;
+  seenTools: Set<string>;
+  resolve: (out: { error?: Error; retryFresh?: boolean }) => void;
+}
+
+interface AgyLiveChild {
+  child: ChildProcess;
+  rl: ReadlineInterface;
+  modelWireId: string;
+  mode: CopilotMode;
+  stderrText: string;
+  exited: boolean;
+}
+
 interface AgySessionState {
   cwd: string;
   agyConversationId?: string;
   modelWireId: string;
   mode: CopilotMode;
-  activeChild?: ChildProcess;
+  live?: AgyLiveChild;
+  activeTurn?: ActiveTurn;
   aborted?: boolean;
+  sentBootstrap?: boolean;
 }
 
 export interface AgyBackendProcessOptions {
@@ -118,11 +139,13 @@ function promptContentToText(blocks: PromptContent[]): string {
   return parts.join("\n\n").trim();
 }
 
-function pickInitialWireId(catalog: ModelEntry[], preferred: string | null | undefined): string {
+function pickInitialWireId(
+  catalog: ModelEntry[],
+  preferred: string | null | undefined
+): string {
   if (preferred && preferred !== AGY_DEFAULT_MODEL_ID) {
     return preferred;
   }
-  // Prefer a fast default if available, otherwise the first discovered model
   const hydrogen = catalog.find((m) => m.baseModelId === "gemini-4-hydrogen");
   if (hydrogen) {
     const low = hydrogen.effortOptions.find((e) => e.value === "low");
@@ -163,6 +186,23 @@ function buildAgyState(session: AgySessionState, catalog: ModelEntry[]): Backend
       },
     },
   };
+}
+
+function killChildTree(child: ChildProcess): void {
+  try {
+    if (process.platform === "win32" && child.pid) {
+      const { spawn } = requireNodeModule<typeof import("node:child_process")>("child_process");
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+    } else {
+      child.kill("SIGTERM");
+    }
+  } catch {
+    try {
+      child.kill();
+    } catch {
+      // Ignore already exited
+    }
+  }
 }
 
 export class AgyBackendProcess implements BackendProcess {
@@ -211,6 +251,257 @@ export class AgyBackendProcess implements BackendProcess {
     handler(event);
   }
 
+  private disposeLive(session: AgySessionState): void {
+    const live = session.live;
+    if (!live) return;
+    session.live = undefined;
+    try {
+      live.rl.close();
+    } catch {
+      // ignore
+    }
+    if (!live.exited) {
+      try {
+        live.child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      killChildTree(live.child);
+    }
+  }
+
+  private ensureLiveChild(
+    sessionId: SessionId,
+    session: AgySessionState,
+    binary: string
+  ): AgyLiveChild {
+    if (
+      session.live &&
+      !session.live.exited &&
+      session.live.modelWireId === session.modelWireId &&
+      session.live.mode === session.mode
+    ) {
+      return session.live;
+    }
+
+    // Model or mode changed (or previous child exited): recycle cleanly while keeping agyConversationId
+    this.disposeLive(session);
+
+    const { spawn } = requireNodeModule<typeof import("node:child_process")>("child_process");
+    const readline = requireNodeModule<typeof import("node:readline")>("readline");
+
+    const args: string[] = [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+    ];
+    if (session.mode === "auto") {
+      args.push("--dangerously-skip-permissions");
+    } else if (session.mode === "plan") {
+      args.push("--mode", "plan");
+    }
+    if (session.modelWireId && session.modelWireId !== AGY_DEFAULT_MODEL_ID) {
+      args.push("--model", session.modelWireId);
+    }
+    if (session.agyConversationId) {
+      args.push("--conversation", session.agyConversationId);
+    }
+
+    const child = spawn(binary, args, {
+      cwd: session.cwd,
+      env: process.env,
+      shell: false,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const rl = readline.createInterface({ input: child.stdout! });
+    const live: AgyLiveChild = {
+      child,
+      rl,
+      modelWireId: session.modelWireId,
+      mode: session.mode,
+      stderrText: "",
+      exited: false,
+    };
+    session.live = live;
+
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith("{")) return;
+
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (obj.event === "init") {
+        if (typeof obj.conversation_id === "string" && obj.conversation_id) {
+          session.agyConversationId = obj.conversation_id;
+        }
+        return;
+      }
+
+      const turn = session.activeTurn;
+      if (!turn) return;
+
+      if (obj.event === "step_update" && obj.step_update && typeof obj.step_update === "object") {
+        const su = obj.step_update as Record<string, unknown>;
+        if (typeof su.conversation_id === "string" && su.conversation_id) {
+          session.agyConversationId = su.conversation_id;
+        }
+
+        if (su.step_type === "agent_response" && typeof su.text_delta === "string" && su.text_delta) {
+          turn.streamedAnyText = true;
+          this.emit(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            messageId: turn.messageId,
+            content: { type: "text", text: su.text_delta },
+          });
+          return;
+        }
+
+        if (su.step_type === "tool" && typeof su.tool_name === "string") {
+          const toolCallId = `agy-tool-${turn.turnId}-${su.step_index ?? turn.seenTools.size}`;
+          const toolInfo = (su.tool_info && typeof su.tool_info === "object"
+            ? (su.tool_info as Record<string, unknown>)
+            : {}) as Record<string, unknown>;
+          const toolParams = (toolInfo.parameters && typeof toolInfo.parameters === "object"
+            ? (toolInfo.parameters as Record<string, unknown>)
+            : {}) as Record<string, unknown>;
+          const { kind, title, filePath } = classifyAgyTool(su.tool_name, toolParams);
+          const locations = filePath ? [{ path: filePath }] : undefined;
+
+          if (!turn.seenTools.has(toolCallId)) {
+            turn.seenTools.add(toolCallId);
+            this.emit(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId,
+              title,
+              kind,
+              status: su.state === "DONE" ? "completed" : "in_progress",
+              rawInput: toolParams,
+              locations,
+              vendorToolName: su.tool_name,
+            });
+          } else {
+            this.emit(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId,
+              title,
+              kind,
+              status:
+                su.state === "DONE"
+                  ? "completed"
+                  : su.state === "ERROR" || su.state === "FAILED"
+                    ? "failed"
+                    : "in_progress",
+              locations,
+              vendorToolName: su.tool_name,
+            });
+          }
+        }
+        return;
+      }
+
+      if (obj.event === "result" && obj.result && typeof obj.result === "object") {
+        const res = obj.result as Record<string, unknown>;
+        if (typeof res.conversation_id === "string" && res.conversation_id) {
+          session.agyConversationId = res.conversation_id;
+        }
+        if (typeof res.error === "string" && res.error.trim()) {
+          turn.resultError = res.error.trim();
+        }
+        if (!turn.streamedAnyText && typeof res.response === "string" && res.response.trim()) {
+          turn.streamedAnyText = true;
+          this.emit(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            messageId: turn.messageId,
+            content: { type: "text", text: res.response },
+          });
+        }
+        if (res.usage && typeof res.usage === "object") {
+          const u = res.usage as Record<string, unknown>;
+          if (typeof u.total_tokens === "number") {
+            this.emit(sessionId, {
+              sessionUpdate: "usage_update",
+              usage: {
+                usedTokens: u.total_tokens,
+                inputTokens: typeof u.input_tokens === "number" ? u.input_tokens : undefined,
+                outputTokens: typeof u.output_tokens === "number" ? u.output_tokens : undefined,
+                cacheReadTokens:
+                  typeof u.cache_read_tokens === "number" ? u.cache_read_tokens : undefined,
+                updatedAt: Date.now(),
+              },
+            });
+          }
+        }
+
+        // Turn completed cleanly — keep the persistent child alive for the next turn!
+        session.activeTurn = undefined;
+        if (turn.resultError) {
+          turn.resolve({ error: new Error(turn.resultError) });
+        } else {
+          turn.resolve({});
+        }
+      }
+    });
+
+    if (child.stderr) {
+      child.stderr.on("data", (chunk: Buffer) => {
+        live.stderrText += chunk.toString("utf8");
+      });
+    }
+
+    child.on("error", (err) => {
+      live.exited = true;
+      if (session.live === live) session.live = undefined;
+      const turn = session.activeTurn;
+      if (turn) {
+        session.activeTurn = undefined;
+        turn.resolve(session.aborted ? {} : { error: err });
+      }
+    });
+
+    child.on("close", (code) => {
+      live.exited = true;
+      if (session.live === live) session.live = undefined;
+      const turn = session.activeTurn;
+      if (!turn) return;
+      session.activeTurn = undefined;
+
+      if (session.aborted) {
+        turn.resolve({});
+        return;
+      }
+      const combinedErr = (turn.resultError || live.stderrText.trim() || "").toLowerCase();
+      if (
+        session.agyConversationId &&
+        !turn.streamedAnyText &&
+        combinedErr.includes("conversation") &&
+        combinedErr.includes("not found")
+      ) {
+        session.agyConversationId = undefined;
+        turn.resolve({ retryFresh: true });
+        return;
+      }
+      if (turn.resultError) {
+        turn.resolve({ error: new Error(turn.resultError) });
+        return;
+      }
+      if (code !== 0 && !turn.streamedAnyText) {
+        turn.resolve({ error: new Error(live.stderrText.trim() || `agy exited with code ${code}`) });
+        return;
+      }
+      turn.resolve({});
+    });
+
+    return live;
+  }
+
   async newSession(params: OpenSessionInput): Promise<OpenSessionOutput> {
     const catalog = await discoverAgyModels(this.opts.resolveBinaryPath());
     const sessionId = uuidv4();
@@ -251,7 +542,14 @@ export class AgyBackendProcess implements BackendProcess {
   async setSessionModel(params: { sessionId: SessionId; modelId: string }): Promise<BackendState> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
-    session.modelWireId = params.modelId || AGY_DEFAULT_MODEL_ID;
+    const nextWireId = params.modelId || AGY_DEFAULT_MODEL_ID;
+    if (session.modelWireId !== nextWireId) {
+      session.modelWireId = nextWireId;
+      // Recycle persistent child on next turn so the new --model takes effect
+      if (!session.activeTurn) {
+        this.disposeLive(session);
+      }
+    }
     const state = buildAgyState(session, getCachedAgyModels());
     this.emit(params.sessionId, { sessionUpdate: "state_changed", state });
     return state;
@@ -266,7 +564,12 @@ export class AgyBackendProcess implements BackendProcess {
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
     const nextMode: CopilotMode =
       params.modeId === "plan" || params.modeId === "default" ? params.modeId : "auto";
-    session.mode = nextMode;
+    if (session.mode !== nextMode) {
+      session.mode = nextMode;
+      if (!session.activeTurn) {
+        this.disposeLive(session);
+      }
+    }
     const state = buildAgyState(session, getCachedAgyModels());
     this.emit(params.sessionId, { sessionUpdate: "state_changed", state });
     return state;
@@ -290,6 +593,13 @@ export class AgyBackendProcess implements BackendProcess {
     return false;
   }
 
+  async closeSession(params: { sessionId: SessionId }): Promise<void> {
+    const session = this.sessions.get(params.sessionId);
+    if (!session) return;
+    this.disposeLive(session);
+    this.sessions.delete(params.sessionId);
+  }
+
   async prompt(params: PromptInput): Promise<void> {
     const session = this.sessions.get(params.sessionId);
     if (!session) {
@@ -302,9 +612,6 @@ export class AgyBackendProcess implements BackendProcess {
         "Antigravity CLI (agy) was not found. Install it with: irm https://antigravity.google/cli/install.ps1 | iex"
       );
     }
-
-    const { spawn } = requireNodeModule<typeof import("node:child_process")>("child_process");
-    const readline = requireNodeModule<typeof import("node:readline")>("readline");
 
     const rawText = promptContentToText(params.prompt);
     const turnId = uuidv4();
@@ -322,223 +629,44 @@ export class AgyBackendProcess implements BackendProcess {
       startedAt: Date.now(),
     });
 
-    const runAttempt = (
-      allowRetryWithoutConversation: boolean
-    ): Promise<{ error?: Error; retryFresh?: boolean }> =>
+    const runAttempt = (): Promise<{ error?: Error; retryFresh?: boolean }> =>
       new Promise((resolve) => {
-        const effectivePrompt = session.agyConversationId
-          ? rawText
-          : [
+        const live = this.ensureLiveChild(params.sessionId, session, binary);
+        live.stderrText = "";
+
+        const needsBootstrap = !session.sentBootstrap && !session.agyConversationId;
+        const effectivePrompt = needsBootstrap
+          ? [
               "You are running inside Obsidian Copilot (headless mode). Never call interactive ask_question tools—ask any clarifying questions in plain text. When creating files or folders, use write_file directly and respond concisely with [[wikilinks]].",
               "",
               rawText,
-            ].join("\n");
+            ].join("\n")
+          : rawText;
 
-        const args: string[] = ["--output-format", "stream-json"];
-        if (session.mode === "auto") {
-          args.push("--dangerously-skip-permissions");
-        } else if (session.mode === "plan") {
-          args.push("--mode", "plan");
-        }
-        if (session.modelWireId && session.modelWireId !== AGY_DEFAULT_MODEL_ID) {
-          args.push("--model", session.modelWireId);
-        }
-        if (session.agyConversationId) {
-          args.push("--conversation", session.agyConversationId);
-        }
-        args.push("-p", effectivePrompt);
-
-        const child = spawn(binary, args, {
-          cwd: session.cwd,
-          env: process.env,
-          shell: false,
-          windowsHide: true,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        session.activeChild = child;
-
-        if (child.stdin) {
-          child.stdin.end();
-        }
-
-        let streamedAnyText = false;
-        let stderrText = "";
-        let resultError: string | undefined;
-        const seenTools = new Set<string>();
-
-        const handleLine = (line: string) => {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith("{")) return;
-
-          let obj: Record<string, unknown>;
-          try {
-            obj = JSON.parse(trimmed) as Record<string, unknown>;
-          } catch {
-            return;
-          }
-
-          if (obj.event === "init") {
-            if (typeof obj.conversation_id === "string" && obj.conversation_id) {
-              session.agyConversationId = obj.conversation_id;
-            }
-            return;
-          }
-
-          if (
-            obj.event === "step_update" &&
-            obj.step_update &&
-            typeof obj.step_update === "object"
-          ) {
-            const su = obj.step_update as Record<string, unknown>;
-            if (typeof su.conversation_id === "string" && su.conversation_id) {
-              session.agyConversationId = su.conversation_id;
-            }
-
-            if (
-              su.step_type === "agent_response" &&
-              typeof su.text_delta === "string" &&
-              su.text_delta
-            ) {
-              streamedAnyText = true;
-              this.emit(params.sessionId, {
-                sessionUpdate: "agent_message_chunk",
-                messageId,
-                content: { type: "text", text: su.text_delta },
-              });
-              return;
-            }
-
-            if (su.step_type === "tool" && typeof su.tool_name === "string") {
-              const toolCallId = `agy-tool-${su.step_index ?? seenTools.size}`;
-              const toolInfo = (su.tool_info && typeof su.tool_info === "object"
-                ? (su.tool_info as Record<string, unknown>)
-                : {}) as Record<string, unknown>;
-              const toolParams = (toolInfo.parameters && typeof toolInfo.parameters === "object"
-                ? (toolInfo.parameters as Record<string, unknown>)
-                : {}) as Record<string, unknown>;
-              const { kind, title, filePath } = classifyAgyTool(su.tool_name, toolParams);
-              const locations = filePath ? [{ path: filePath }] : undefined;
-
-              if (!seenTools.has(toolCallId)) {
-                seenTools.add(toolCallId);
-                this.emit(params.sessionId, {
-                  sessionUpdate: "tool_call",
-                  toolCallId,
-                  title,
-                  kind,
-                  status: su.state === "DONE" ? "completed" : "in_progress",
-                  rawInput: toolParams,
-                  locations,
-                  vendorToolName: su.tool_name,
-                });
-              } else {
-                this.emit(params.sessionId, {
-                  sessionUpdate: "tool_call_update",
-                  toolCallId,
-                  title,
-                  kind,
-                  status:
-                    su.state === "DONE"
-                      ? "completed"
-                      : su.state === "ERROR" || su.state === "FAILED"
-                        ? "failed"
-                        : "in_progress",
-                  locations,
-                  vendorToolName: su.tool_name,
-                });
-              }
-            }
-            return;
-          }
-
-          if (obj.event === "result" && obj.result && typeof obj.result === "object") {
-            const res = obj.result as Record<string, unknown>;
-            if (typeof res.conversation_id === "string" && res.conversation_id) {
-              session.agyConversationId = res.conversation_id;
-            }
-            if (typeof res.error === "string" && res.error.trim()) {
-              resultError = res.error.trim();
-            }
-            if (!streamedAnyText && typeof res.response === "string" && res.response.trim()) {
-              streamedAnyText = true;
-              this.emit(params.sessionId, {
-                sessionUpdate: "agent_message_chunk",
-                messageId,
-                content: { type: "text", text: res.response },
-              });
-            }
-            if (res.usage && typeof res.usage === "object") {
-              const u = res.usage as Record<string, unknown>;
-              if (typeof u.total_tokens === "number") {
-                this.emit(params.sessionId, {
-                  sessionUpdate: "usage_update",
-                  usage: {
-                    usedTokens: u.total_tokens,
-                    inputTokens: typeof u.input_tokens === "number" ? u.input_tokens : undefined,
-                    outputTokens: typeof u.output_tokens === "number" ? u.output_tokens : undefined,
-                    cacheReadTokens:
-                      typeof u.cache_read_tokens === "number" ? u.cache_read_tokens : undefined,
-                    updatedAt: Date.now(),
-                  },
-                });
-              }
-            }
-          }
+        session.activeTurn = {
+          turnId,
+          messageId,
+          streamedAnyText: false,
+          seenTools: new Set<string>(),
+          resolve,
         };
 
-        if (child.stdout) {
-          const rl = readline.createInterface({ input: child.stdout });
-          rl.on("line", handleLine);
+        try {
+          live.child.stdin?.write(
+            JSON.stringify({ event: "user", message: { content: effectivePrompt } }) + "\n"
+          );
+          session.sentBootstrap = true;
+        } catch (err) {
+          session.activeTurn = undefined;
+          this.disposeLive(session);
+          resolve({ error: err instanceof Error ? err : new Error(String(err)) });
         }
-        if (child.stderr) {
-          child.stderr.on("data", (chunk: Buffer) => {
-            stderrText += chunk.toString("utf8");
-          });
-        }
-
-        const done = (out: { error?: Error; retryFresh?: boolean }) => {
-          if (session.activeChild === child) {
-            session.activeChild = undefined;
-          }
-          resolve(out);
-        };
-
-        child.on("error", (err) => {
-          done(session.aborted ? {} : { error: err });
-        });
-
-        child.on("close", (code) => {
-          if (session.aborted) {
-            done({});
-            return;
-          }
-          const combinedErr = (resultError || stderrText.trim() || "").toLowerCase();
-          if (
-            allowRetryWithoutConversation &&
-            session.agyConversationId &&
-            !streamedAnyText &&
-            combinedErr.includes("conversation") &&
-            combinedErr.includes("not found")
-          ) {
-            session.agyConversationId = undefined;
-            done({ retryFresh: true });
-            return;
-          }
-          if (resultError) {
-            done({ error: new Error(resultError) });
-            return;
-          }
-          if (code !== 0 && !streamedAnyText) {
-            done({ error: new Error(stderrText.trim() || `agy exited with code ${code}`) });
-            return;
-          }
-          done({});
-        });
       });
 
-    let outcome = await runAttempt(true);
+    let outcome = await runAttempt();
     if (outcome.retryFresh && !session.aborted) {
-      outcome = await runAttempt(false);
+      session.sentBootstrap = false;
+      outcome = await runAttempt();
     }
 
     this.emit(params.sessionId, {
@@ -552,24 +680,15 @@ export class AgyBackendProcess implements BackendProcess {
 
   async cancel(params: CancelInput): Promise<void> {
     const session = this.sessions.get(params.sessionId);
-    if (!session || !session.activeChild) return;
+    if (!session) return;
     session.aborted = true;
-    const child = session.activeChild;
-    try {
-      if (process.platform === "win32" && child.pid) {
-        const { spawn } = requireNodeModule<typeof import("node:child_process")>("child_process");
-        spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
-      } else {
-        child.kill("SIGTERM");
-      }
-    } catch {
-      child.kill();
-    }
+    this.disposeLive(session);
   }
 
   async shutdown(): Promise<void> {
-    for (const [id] of this.sessions) {
-      await this.cancel({ sessionId: id });
+    for (const [, session] of this.sessions) {
+      session.aborted = true;
+      this.disposeLive(session);
     }
     this.sessions.clear();
     this.running = false;
