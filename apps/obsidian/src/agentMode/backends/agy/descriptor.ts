@@ -2,6 +2,7 @@ import { Notice } from "obsidian";
 import {
   getSettings,
   subscribeToSettingsChange,
+  updateAgentModeBackendFields,
   type CopilotSettings,
 } from "@/settings/model";
 import { getVaultBase } from "@/utils/vaultPath";
@@ -16,16 +17,23 @@ import type {
 } from "@/agentMode/session/types";
 import type { BackendStartArgs } from "@/agentMode/session/descriptor";
 import type { Destination } from "@/types/destination";
-import { AgyBackendProcess, AGY_DEFAULT_MODEL_ID } from "./AgyBackendProcess";
+import { AgyBackendProcess } from "./AgyBackendProcess";
+import {
+  discoverAgyModels,
+  formatAgyModelWireId,
+  getCachedAgyModels,
+  parseAgyModelWireId,
+  subscribeAgyModels,
+} from "./agyModels";
 import { AgyLogo } from "./AgyLogo";
 import { AgySettingsPanel } from "./AgySettingsPanel";
 import { openAgyInTerminal, resolveAgyBinarySync } from "./agyBinaryResolver";
 
 const agyWire: ModelWireCodec = {
-  encode: (selection: ModelSelection) => selection.baseModelId || AGY_DEFAULT_MODEL_ID,
+  encode: (selection: ModelSelection) => formatAgyModelWireId(selection),
   decode: (wireId: string) => ({
-    selection: { baseModelId: wireId || AGY_DEFAULT_MODEL_ID, effort: null },
-    provider: "google",
+    selection: parseAgyModelWireId(wireId),
+    provider: wireId.startsWith("claude-") ? "anthropic" : "google",
   }),
 };
 
@@ -36,7 +44,7 @@ export const AgyBackendDescriptor: BackendDescriptor = {
   selfHostable: false,
   routesCopilotModels: false,
   setupDescription:
-    "Google Antigravity CLI (Gemini 4 Neon, Carbon, Hydrogen) using your local agy subscription.",
+    "Google Antigravity CLI (Gemini Neon, Carbon, Helium, Hydrogen, Orchestrator) using your local agy subscription.",
   skillsProjectDir: ".agents/skills",
   crossDiscoveredAgents: [],
   restartOnManagedSkillsChange: false,
@@ -45,19 +53,24 @@ export const AgyBackendDescriptor: BackendDescriptor = {
   listsSummarizedSessionTitles: false,
   wire: agyWire,
 
+  async onPluginLoad(): Promise<void> {
+    const binary = resolveAgyBinarySync(getSettings().agentMode?.backends?.agy?.binaryPath);
+    if (binary) {
+      void discoverAgyModels(binary);
+    }
+  },
+
   initialEnabledModels(models) {
     return models.map((m) => m.baseModelId);
   },
 
   getEnabledModelEntries(_settings: CopilotSettings): EnabledModelEntry[] {
-    return [
-      {
-        baseModelId: AGY_DEFAULT_MODEL_ID,
-        name: "Antigravity (Terminal Default)",
-        description: "Uses the active model configured in your agy CLI (/model)",
-        credentialState: "ok",
-      },
-    ];
+    return getCachedAgyModels().map((m) => ({
+      baseModelId: m.baseModelId,
+      name: m.name,
+      description: m.description,
+      credentialState: "ok",
+    }));
   },
 
   dataDestination(): Destination {
@@ -78,7 +91,12 @@ export const AgyBackendDescriptor: BackendDescriptor = {
   },
 
   subscribeInstallState(cb: () => void): () => void {
-    return subscribeToSettingsChange(cb);
+    const unsubSettings = subscribeToSettingsChange(cb);
+    const unsubModels = subscribeAgyModels(cb);
+    return () => {
+      unsubSettings();
+      unsubModels();
+    };
   },
 
   openInstallUI(app): void {
@@ -98,12 +116,17 @@ export const AgyBackendDescriptor: BackendDescriptor = {
     return new AgyBackendProcess({
       resolveBinaryPath: () =>
         resolveAgyBinarySync(getSettings().agentMode?.backends?.agy?.binaryPath),
+      getDefaultModelWireId: () => {
+        const saved = getSettings().agentMode?.backends?.agy?.defaultModel;
+        return saved ? formatAgyModelWireId(saved) : null;
+      },
     });
   },
 
   SettingsPanel: AgySettingsPanel,
 
   async applySelection(session: ModelSelectionSession, selection: ModelSelection): Promise<void> {
+    updateAgentModeBackendFields("agy", { defaultModel: selection });
     await session.applyModelWireId(agyWire.encode(selection));
   },
 };

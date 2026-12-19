@@ -11,6 +11,7 @@ import type {
   ListSessionsOutput,
   LoadSessionInput,
   LoadSessionOutput,
+  ModelEntry,
   OpenSessionInput,
   OpenSessionOutput,
   PermissionDecision,
@@ -24,13 +25,20 @@ import type {
   SessionUpdate,
   SessionUpdateHandler,
 } from "@/agentMode/session/types";
+import {
+  AGY_DEFAULT_MODEL_ID,
+  discoverAgyModels,
+  formatAgyModelWireId,
+  getCachedAgyModels,
+  parseAgyModelWireId,
+} from "./agyModels";
 
-export const AGY_DEFAULT_MODEL_ID = "default";
+export { AGY_DEFAULT_MODEL_ID };
 
 interface AgySessionState {
   cwd: string;
   agyConversationId?: string;
-  modelId: string;
+  modelWireId: string;
   mode: CopilotMode;
   activeChild?: ChildProcess;
   aborted?: boolean;
@@ -38,6 +46,7 @@ interface AgySessionState {
 
 export interface AgyBackendProcessOptions {
   resolveBinaryPath: () => string | null;
+  getDefaultModelWireId?: () => string | null;
 }
 
 function classifyAgyTool(
@@ -109,19 +118,35 @@ function promptContentToText(blocks: PromptContent[]): string {
   return parts.join("\n\n").trim();
 }
 
-function buildAgyState(session: AgySessionState): BackendState {
+function pickInitialWireId(catalog: ModelEntry[], preferred: string | null | undefined): string {
+  if (preferred && preferred !== AGY_DEFAULT_MODEL_ID) {
+    return preferred;
+  }
+  // Prefer a fast default if available, otherwise the first discovered model
+  const hydrogen = catalog.find((m) => m.baseModelId === "gemini-4-hydrogen");
+  if (hydrogen) {
+    const low = hydrogen.effortOptions.find((e) => e.value === "low");
+    return formatAgyModelWireId({
+      baseModelId: hydrogen.baseModelId,
+      effort: low?.value ?? hydrogen.effortOptions[0]?.value ?? null,
+    });
+  }
+  const first = catalog[0];
+  if (first && first.baseModelId !== AGY_DEFAULT_MODEL_ID) {
+    return formatAgyModelWireId({
+      baseModelId: first.baseModelId,
+      effort: first.effortOptions[0]?.value ?? null,
+    });
+  }
+  return AGY_DEFAULT_MODEL_ID;
+}
+
+function buildAgyState(session: AgySessionState, catalog: ModelEntry[]): BackendState {
+  const current = parseAgyModelWireId(session.modelWireId);
   return {
     model: {
-      current: { baseModelId: session.modelId, effort: null },
-      availableModels: [
-        {
-          baseModelId: AGY_DEFAULT_MODEL_ID,
-          name: "Antigravity (Terminal Default)",
-          description: "Uses the model configured in agy CLI (/model)",
-          provider: "google",
-          effortOptions: [],
-        },
-      ],
+      current,
+      availableModels: catalog,
       apply: { kind: "setModel" },
     },
     mode: {
@@ -187,30 +212,32 @@ export class AgyBackendProcess implements BackendProcess {
   }
 
   async newSession(params: OpenSessionInput): Promise<OpenSessionOutput> {
+    const catalog = await discoverAgyModels(this.opts.resolveBinaryPath());
     const sessionId = uuidv4();
     const stateObj: AgySessionState = {
       cwd: params.cwd,
-      modelId: AGY_DEFAULT_MODEL_ID,
+      modelWireId: pickInitialWireId(catalog, this.opts.getDefaultModelWireId?.()),
       mode: "auto",
     };
     this.sessions.set(sessionId, stateObj);
-    return { sessionId, state: buildAgyState(stateObj) };
+    return { sessionId, state: buildAgyState(stateObj, catalog) };
   }
 
   async resumeSession(params: ResumeSessionInput): Promise<ResumeSessionOutput> {
+    const catalog = await discoverAgyModels(this.opts.resolveBinaryPath());
     const existing = this.sessions.get(params.sessionId);
     if (existing) {
       existing.cwd = params.cwd;
-      return { sessionId: params.sessionId, state: buildAgyState(existing) };
+      return { sessionId: params.sessionId, state: buildAgyState(existing, catalog) };
     }
     const stateObj: AgySessionState = {
       cwd: params.cwd,
       agyConversationId: params.sessionId,
-      modelId: AGY_DEFAULT_MODEL_ID,
+      modelWireId: pickInitialWireId(catalog, this.opts.getDefaultModelWireId?.()),
       mode: "auto",
     };
     this.sessions.set(params.sessionId, stateObj);
-    return { sessionId: params.sessionId, state: buildAgyState(stateObj) };
+    return { sessionId: params.sessionId, state: buildAgyState(stateObj, catalog) };
   }
 
   async loadSession(params: LoadSessionInput): Promise<LoadSessionOutput> {
@@ -224,8 +251,8 @@ export class AgyBackendProcess implements BackendProcess {
   async setSessionModel(params: { sessionId: SessionId; modelId: string }): Promise<BackendState> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
-    session.modelId = params.modelId || AGY_DEFAULT_MODEL_ID;
-    const state = buildAgyState(session);
+    session.modelWireId = params.modelId || AGY_DEFAULT_MODEL_ID;
+    const state = buildAgyState(session, getCachedAgyModels());
     this.emit(params.sessionId, { sessionUpdate: "state_changed", state });
     return state;
   }
@@ -240,7 +267,7 @@ export class AgyBackendProcess implements BackendProcess {
     const nextMode: CopilotMode =
       params.modeId === "plan" || params.modeId === "default" ? params.modeId : "auto";
     session.mode = nextMode;
-    const state = buildAgyState(session);
+    const state = buildAgyState(session, getCachedAgyModels());
     this.emit(params.sessionId, { sessionUpdate: "state_changed", state });
     return state;
   }
@@ -256,7 +283,7 @@ export class AgyBackendProcess implements BackendProcess {
   }): Promise<BackendState> {
     const session = this.sessions.get(params.sessionId);
     if (!session) throw new Error(`Unknown session ${params.sessionId}`);
-    return buildAgyState(session);
+    return buildAgyState(session, getCachedAgyModels());
   }
 
   isSetSessionConfigOptionSupported(): boolean {
@@ -313,8 +340,8 @@ export class AgyBackendProcess implements BackendProcess {
         } else if (session.mode === "plan") {
           args.push("--mode", "plan");
         }
-        if (session.modelId && session.modelId !== AGY_DEFAULT_MODEL_ID) {
-          args.push("--model", session.modelId);
+        if (session.modelWireId && session.modelWireId !== AGY_DEFAULT_MODEL_ID) {
+          args.push("--model", session.modelWireId);
         }
         if (session.agyConversationId) {
           args.push("--conversation", session.agyConversationId);
