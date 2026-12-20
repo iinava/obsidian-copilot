@@ -47,6 +47,38 @@ export const AgentTurnDurationIndicator: React.FC<AgentTurnDurationIndicatorProp
 
   const durationMs = isRunning ? Math.max(0, now - props.startedAtMs) : props.durationMs;
 
+  if (isRunning) {
+    return (
+      <div
+        ref={rootRef}
+        className={cn(
+          "tw-text-ui-medium",
+          !props.inline && "tw-mb-2 tw-mt-1 tw-w-full max-md:tw-mb-1.5 max-md:tw-mt-0.5"
+        )}
+      >
+        <div className="copilot-affect-live-pill">
+          <span className="copilot-affect-pulse-dot" aria-hidden="true">
+            <span className="copilot-affect-pulse-ring" />
+          </span>
+          <span className="tw-flex tw-size-icon-xs tw-shrink-0 tw-items-center tw-justify-center">
+            {props.icon ?? <CopilotSpinner animated />}
+          </span>
+          <span>
+            <span className="copilot-affect-shimmer-text copilot-shimmer-text tw-font-medium">
+              {props.label ?? "Worked for"}
+            </span>{" "}
+            <span className="copilot-affect-live-timer tw-tabular-nums">
+              {formatWorkedDuration(durationMs)}
+            </span>
+          </span>
+          <span className="tw-sr-only" role="status" aria-live="polite">
+            {props.label ?? "Working"}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       ref={rootRef}
@@ -62,19 +94,12 @@ export const AgentTurnDurationIndicator: React.FC<AgentTurnDurationIndicatorProp
         )}
       >
         <span className="tw-flex tw-size-icon-xs tw-shrink-0 tw-items-center tw-justify-start">
-          {props.icon ?? <CopilotSpinner animated={isRunning} />}
+          {props.icon ?? <CopilotSpinner animated={false} />}
         </span>
         <span>
-          <span className={isRunning ? "copilot-shimmer-text tw-font-medium" : "tw-font-medium"}>
-            {props.label ?? "Worked for"}
-          </span>{" "}
+          <span className="tw-font-medium">{props.label ?? "Worked for"}</span>{" "}
           <span className="tw-tabular-nums">{formatWorkedDuration(durationMs)}</span>
         </span>
-        {isRunning ? (
-          <span className="tw-sr-only" role="status" aria-live="polite">
-            {props.label ?? "Working"}
-          </span>
-        ) : null}
       </div>
     </div>
   );

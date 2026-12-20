@@ -48,6 +48,7 @@ export const ActivityGroupCard: React.FC<ActivityGroupCardProps> = ({
       secondary={!open ? liveStep : undefined}
       expandable
       open={open}
+      active={isProcessing}
       onToggle={onToggle}
     >
       {group.members.map((m, i) => renderMember(m, i))}

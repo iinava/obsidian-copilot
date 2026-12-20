@@ -128,7 +128,7 @@ export const AgentTrail: React.FC<AgentTrailProps> = ({
     ) : null;
 
   return (
-    <div className="tw-group/response tw-flex tw-flex-col tw-gap-1">
+    <div className="copilot-affect-fade-up tw-group/response tw-flex tw-flex-col tw-gap-1">
       <LinearTrail
         parts={parts}
         isStreaming={isStreaming}

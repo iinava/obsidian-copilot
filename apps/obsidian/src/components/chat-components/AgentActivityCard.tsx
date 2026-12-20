@@ -9,6 +9,7 @@ export interface AgentActivityCardProps {
   secondary?: React.ReactNode;
   expandable?: boolean;
   open?: boolean;
+  active?: boolean;
   onToggle?: () => void;
   onOpen?: () => void;
   children?: React.ReactNode;
@@ -21,6 +22,7 @@ export const AgentActivityCard: React.FC<AgentActivityCardProps> = ({
   secondary,
   expandable = false,
   open = false,
+  active = false,
   onToggle,
   onOpen,
   children,
@@ -30,11 +32,16 @@ export const AgentActivityCard: React.FC<AgentActivityCardProps> = ({
   const activate = canToggle ? onToggle : onOpen;
 
   return (
-    <div className="tw-my-1 tw-flex tw-w-full tw-flex-col tw-gap-0.5">
+    <div
+      className={cn(
+        "copilot-affect-trace-card tw-my-1 tw-flex tw-w-full tw-flex-col tw-gap-0.5",
+        active && "is-active"
+      )}
+    >
       <div
         data-agent-activity-card-header
         className={cn(
-          "tw-flex tw-w-full tw-items-center tw-gap-1.5 tw-pl-1 tw-text-left tw-text-sm tw-text-faint",
+          "copilot-affect-trace-header tw-flex tw-w-full tw-items-center tw-gap-1.5 tw-text-left tw-text-sm tw-text-faint",
           activate
             ? "tw-cursor-pointer hover:tw-text-normal focus-visible:tw-text-normal"
             : "tw-cursor-default"
@@ -75,7 +82,7 @@ export const AgentActivityCard: React.FC<AgentActivityCardProps> = ({
       {canToggle && open ? (
         <div
           id={bodyId}
-          className="tw-ml-1 tw-mt-1 tw-flex tw-flex-col tw-gap-1 tw-border-l tw-border-border tw-pl-3"
+          className="copilot-affect-trace-body tw-ml-2 tw-mt-0.5 tw-flex tw-flex-col tw-gap-1 tw-border-l tw-border-border tw-pb-1.5 tw-pl-3 tw-pr-2"
         >
           {children}
         </div>

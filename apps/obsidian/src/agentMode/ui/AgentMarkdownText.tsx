@@ -24,7 +24,7 @@ export const AgentMarkdownText: React.FC<AgentMarkdownTextProps> = ({
   return (
     <>
       <Markdown
-        className="tw-p-1 tw-text-sm"
+        className={streaming ? "copilot-affect-streaming tw-p-1 tw-text-sm" : "tw-p-1 tw-text-sm"}
         sourcePath={sourcePath}
         text={shown}
         streaming={streaming}
