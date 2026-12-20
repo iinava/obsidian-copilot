@@ -443,7 +443,19 @@ export class AgyBackendProcess implements BackendProcess {
         // Turn completed cleanly — keep the persistent child alive for the next turn!
         session.activeTurn = undefined;
         if (turn.resultError) {
-          turn.resolve({ error: new Error(turn.resultError) });
+          const lowerErr = turn.resultError.toLowerCase();
+          if (
+            session.agyConversationId &&
+            !turn.streamedAnyText &&
+            lowerErr.includes("conversation") &&
+            lowerErr.includes("not found")
+          ) {
+            session.agyConversationId = undefined;
+            this.disposeLive(session);
+            turn.resolve({ retryFresh: true });
+          } else {
+            turn.resolve({ error: new Error(turn.resultError) });
+          }
         } else {
           turn.resolve({});
         }
@@ -523,7 +535,8 @@ export class AgyBackendProcess implements BackendProcess {
     }
     const stateObj: AgySessionState = {
       cwd: params.cwd,
-      agyConversationId: params.sessionId,
+      // Copilot's persisted sessionId is not guaranteed to be an agy conversation_id
+      agyConversationId: undefined,
       modelWireId: pickInitialWireId(catalog, this.opts.getDefaultModelWireId?.()),
       mode: "auto",
     };
